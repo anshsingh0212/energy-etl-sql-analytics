@@ -175,14 +175,17 @@ def transform_readings(readings: pd.DataFrame, consumers: pd.DataFrame,
 
     df["reading_date"] = pd.to_datetime(df["reading_date"])
 
-    # Fill missing with interpolation per consumer
+    # Fill missing with interpolation per consumer, flagging the filled days
+    # as estimated so billed energy can be traced back to real reads
     df = df.sort_values(["consumer_id", "reading_date"])
+    df["is_estimated"] = df["energy_kwh"].isna().astype(int)
     df["energy_kwh"] = (
         df.groupby("consumer_id")["energy_kwh"]
           .transform(lambda x: x.interpolate(method="linear").ffill().bfill())
     )
 
-    # Billing columns
+    # Billing columns (energy charge per day; the fixed monthly charge is
+    # added once per consumer-month in fact_monthly_kpi)
     df["billing_amount"]  = (df["energy_kwh"] * df["rate_per_unit"]).round(2)
     df["month_year"]      = df["reading_date"].dt.to_period("M").astype(str)
     df["day_of_week"]     = df["reading_date"].dt.day_name()
@@ -231,12 +234,15 @@ def load_to_db(consumers: pd.DataFrame, tariffs: pd.DataFrame,
             total_energy_kwh  = ("energy_kwh",     "sum"),
             avg_energy_kwh    = ("energy_kwh",     "mean"),
             billing_amount    = ("billing_amount", "sum"),
+            fixed_charge_inr  = ("fixed_charge_month", "first"),
+            estimated_days    = ("is_estimated",   "sum"),
             comm_failure_days = ("comm_failed",    "sum"),
             anomaly_days      = ("is_anomaly",     "sum"),
             days_in_month     = ("energy_kwh",     "count"),
         )
         .reset_index()
     )
+    monthly["total_bill_inr"] = (monthly["billing_amount"] + monthly["fixed_charge_inr"]).round(2)
     monthly["data_availability_pct"] = (
         (monthly["days_in_month"] - monthly["comm_failure_days"]) /
          monthly["days_in_month"] * 100

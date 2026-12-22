@@ -60,3 +60,36 @@ def test_monthly_kpi_counts_only_comm_failures(pipeline):
     assert kpi["comm_failure_days"].sum() == failed
     assert kpi["anomaly_days"].sum() == transformed["is_anomaly"].sum()
     assert (kpi["data_availability_pct"] <= 100).all()
+
+
+def test_estimated_flag_and_fixed_charges(pipeline):
+    workdir, transformed = pipeline
+    raw = pd.read_csv(workdir / "data" / "raw" / "meter_readings.csv")
+    assert transformed["is_estimated"].sum() == raw["energy_kwh"].isna().sum()
+    with sqlite3.connect(workdir / "data" / "mdms.db") as conn:
+        kpi = pd.read_sql("SELECT * FROM fact_monthly_kpi", conn)
+    assert kpi["estimated_days"].sum() == transformed["is_estimated"].sum()
+    diff = (kpi["total_bill_inr"] - kpi["billing_amount"] - kpi["fixed_charge_inr"]).abs()
+    assert (diff < 0.01).all()
+    assert (kpi["fixed_charge_inr"] > 0).all()
+
+
+def test_kpi_report_runs_every_query(pipeline):
+    workdir, _ = pipeline
+    root = Path(__file__).resolve().parents[1]
+    (workdir / "sql").mkdir(exist_ok=True)
+    (workdir / "sql" / "analytics_queries.sql").write_text(
+        (root / "sql" / "analytics_queries.sql").read_text())
+    with pytest.MonkeyPatch.context() as mp:
+        mp.chdir(workdir)
+        spec = importlib.util.spec_from_file_location("kpi_report", root / "src" / "kpi_report.py")
+        kpi = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(kpi)
+        queries = kpi.load_queries()
+        kpi.main()
+    assert len(queries) == 8
+    for slug in queries:
+        assert len(pd.read_csv(workdir / "outputs" / f"kpi_{slug}.csv")) > 0
+    assert (workdir / "outputs" / "kpi_dashboard.png").stat().st_size > 10_000
+    summary = pd.read_csv(workdir / "outputs" / "kpi_summary.csv").iloc[0]
+    assert summary["data_availability_pct"] < 100

@@ -16,7 +16,8 @@ A meter data management system (MDMS) collects readings from smart meters, check
 3. **Validate** data quality and write a report
 4. **Transform**: join consumer and tariff details, fill gaps, calculate billing and demand utilisation, flag anomalies
 5. **Load** everything into a SQLite database with dimension, fact and monthly KPI tables, plus indexes
-6. **Analyse** with SQL
+6. **Analyse** with 8 SQL queries
+7. **Report**: export every query to CSV and build a KPI dashboard
 
 Every step is logged with timestamps to the console and to a log file.
 
@@ -46,8 +47,8 @@ Counts missing readings, negative energy, communication failures and duplicate c
 
 ### Transform
 - Joins each reading with its consumer's type, tariff, zone, feeder and contracted demand, and with the tariff rates
-- Fills missing energy per consumer by linear interpolation, then forward and back fill at the edges
-- Adds `billing_amount` (energy × rate), `month_year`, `day_of_week` and `is_weekend`
+- Flags every missing reading as `is_estimated`, then fills it per consumer by linear interpolation, with forward and back fill at the edges
+- Adds `billing_amount` (daily energy × rate), `month_year`, `day_of_week` and `is_weekend`
 - Adds `demand_utilisation_pct` (maximum demand as a share of contracted demand, capped at 200%)
 - Flags `is_anomaly` for readings more than 3 standard deviations above the consumer's mean, negative readings and failed communication
 
@@ -60,7 +61,7 @@ Writes to `data/mdms.db`:
 | `dim_tariffs` | Dimension | Tariff table |
 | `fact_readings` | Fact | Raw daily readings as received |
 | `fact_billing` | Fact | Transformed readings with tariff, billing, utilisation and anomaly columns |
-| `fact_monthly_kpi` | Aggregate | Per consumer per month: total and average energy, billing, communication-failure days, anomaly days, days in the month and data availability % |
+| `fact_monthly_kpi` | Aggregate | Per consumer per month: total and average energy, energy charge, fixed charge, total bill, estimated days, communication-failure days, anomaly days, days in the month and data availability % |
 
 It also creates indexes on consumer, reading date and billing month, then logs the row count of every table.
 
@@ -68,7 +69,37 @@ It also creates indexes on consumer, reading date and billing month, then logs t
 
 ## 🧮 SQL analytics
 
-`sql/analytics_queries.sql` holds the analytics queries. The current query is a **monthly KPI dashboard** over `fact_monthly_kpi`: consumers, average data availability, total energy, total billing (₹), average consumption per consumer and total communication-failure days, per month.
+`sql/analytics_queries.sql` holds 8 queries, using CTEs, window functions (`RANK`, `LAG`), `HAVING` filters and a dimension join:
+
+| # | Query | Answers |
+|---|---|---|
+| 1 | Monthly KPI dashboard | Consumers, data availability, energy, total billing (₹), consumption per consumer, communication-failure and estimated days, per month |
+| 2 | Data availability by zone and feeder | Which part of the network loses the most readings |
+| 3 | Revenue and consumption by consumer type | Each category's share of energy and billing, and its effective rate |
+| 4 | Top 10 consumers by consumption | The biggest consumers, with their rank inside their type |
+| 5 | Month-over-month growth by consumer type | Consumption trend per category |
+| 6 | Demand utilisation | Consumers at 90% of their contracted demand or more |
+| 7 | Repeated communication failures | Meters with 3 or more failed days, as field-visit candidates |
+| 8 | Anomaly hotspots | Feeder-months with the highest anomaly rate |
+
+## 📈 KPI report
+
+`src/kpi_report.py` reads the database and:
+- runs every query in `sql/analytics_queries.sql` and saves each result as `outputs/kpi_<query>.csv`
+- builds `outputs/kpi_dashboard.png`: monthly energy and billing, billing share by consumer type, data availability by month against a 98% target, availability by feeder, and daily demand utilisation by consumer type
+- writes the headline numbers to `outputs/kpi_summary.csv`
+
+From a run of the current code:
+
+| KPI | Value |
+|---|---|
+| Consumers (active) | 200 (134) |
+| Daily readings | 29,484 |
+| Energy | 1,189.4 MWh |
+| Billing, energy plus fixed charges | ₹93.1 lakh |
+| Data availability | 98.04% |
+| Estimated readings | 579 |
+| Anomalies flagged | 611 |
 
 ---
 
@@ -93,9 +124,11 @@ pip install -r requirements.txt
 # 3. Run the pipeline: generate → extract → validate → transform → load
 python src/etl_pipeline.py
 
-# 4. Run the SQL analytics (needs the sqlite3 command-line tool)
-sqlite3 -header -column data/mdms.db < sql/analytics_queries.sql
+# 4. Run the SQL analytics and build the KPI report
+python src/kpi_report.py
 ```
+
+To run the queries by hand instead, use any SQLite client, for example `sqlite3 -header -column data/mdms.db < sql/analytics_queries.sql`.
 
 Run everything from the repository root, because the scripts use relative paths.
 
@@ -106,7 +139,7 @@ pip install pytest
 pytest
 ```
 
-The tests run the whole pipeline in a temporary empty folder and check that it starts on a fresh clone, that missing readings are marked as communication failures, that every gap is filled, and that the monthly KPIs count communication failures correctly.
+The tests run the whole pipeline and the KPI report in a temporary empty folder. They check that it starts on a fresh clone, that missing readings are marked as communication failures and flagged as estimated, that every gap is filled, that the monthly KPIs count failures and fixed charges correctly, and that all 8 queries return rows.
 
 **Configuration:** no environment variables are needed. The database path is `DB_PATH` at the top of each script, and data volumes and date ranges are set in `generate_raw_data()`.
 
@@ -118,6 +151,9 @@ The tests run the whole pipeline in a temporary empty folder and check that it s
 | `data/mdms.db` | SQLite MDMS database |
 | `outputs/data_quality_report.json` | Data quality counts and integrity % |
 | `outputs/etl_pipeline.log` | Timestamped log of every stage |
+| `outputs/kpi_<query>.csv` | One CSV per SQL query |
+| `outputs/kpi_dashboard.png` | KPI dashboard |
+| `outputs/kpi_summary.csv` | Headline KPIs |
 
 These files are not committed. They are created when you run the pipeline.
 
@@ -129,28 +165,26 @@ These files are not committed. They are created when you run the pipeline.
 energy-etl-sql-analytics/
 ├── src/
 │   ├── etl_pipeline.py        # data generation, extract, validate, transform, load
-│   └── kpi_report.py          # KPI report generator (in progress)
+│   └── kpi_report.py          # runs the SQL, saves CSVs, builds the KPI dashboard
 ├── sql/
 │   └── analytics_queries.sql  # SQL analytics on the MDMS database
 ├── tests/
-│   └── test_etl_pipeline.py   # end-to-end pipeline tests (pytest)
+│   └── test_etl_pipeline.py   # end-to-end pipeline and report tests (pytest)
 ├── requirements.txt
 └── README.md
 ```
 
 ---
 
-## 🧭 Status and roadmap
+## 🧭 Status and next steps
 
-**Working:** data generation, extract, validation, transform and load into SQLite, the monthly KPI query, and automated tests.
+**Working:** data generation, extract, validation, transform and load into SQLite, 8 SQL queries, the KPI report and dashboard, and automated tests.
 
-**In progress:**
-- **KPI report** (`src/kpi_report.py`): so far it sets up the database connection and a query helper. The plan is a visual dashboard and CSV summaries for management reporting.
-- **More SQL analytics** in `sql/analytics_queries.sql`.
+**Limits of the simulated data:**
+- Readings are daily totals, so the time-of-day peak rates in the tariff table can't be applied. That needs 15-minute or hourly interval data.
+- Billing covers energy and fixed charges only, without taxes, subsidies or slab rates.
 
-**Next:**
-- Use the fixed monthly charge and time-of-day rate in billing (both are loaded but not yet applied).
-- Flag interpolated readings as estimated, so billing on filled gaps can be told apart.
+**Ideas for next steps:** load 15-minute block-load data to apply time-of-day billing, and move the database to PostgreSQL for a multi-user setup.
 
 ---
 
