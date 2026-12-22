@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 # ── LOGGING ───────────────────────────────────────────────────────────────────
+os.makedirs("outputs", exist_ok=True)   # the log file below lives here
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
@@ -93,6 +94,7 @@ def generate_raw_data():
                 energy = np.nan
             else:
                 energy = round(max(0, np.random.normal(base * day_factor, base * 0.15)), 3)
+            received = pd.notna(energy)   # NaN is truthy, so `if energy` can't detect it
 
             records.append({
                 "consumer_id"          : cons["consumer_id"],
@@ -100,9 +102,9 @@ def generate_raw_data():
                 "energy_kwh"           : energy,
                 "import_kwh"           : energy,
                 "export_kwh"           : round(max(0, np.random.normal(0, 0.5)), 3),
-                "max_demand_kva"       : round(energy / 24 * np.random.uniform(1.5, 2.5), 3) if energy else None,
+                "max_demand_kva"       : round(energy / 24 * np.random.uniform(1.5, 2.5), 3) if received else None,
                 "power_factor_avg"     : round(np.random.uniform(0.85, 0.99), 3),
-                "communication_status" : "OK" if energy else "FAILED",
+                "communication_status" : "OK" if received else "FAILED",
                 "reading_source"       : np.random.choice(["AMR", "AMI", "MANUAL"], p=[0.05, 0.90, 0.05]),
             })
 
@@ -153,7 +155,7 @@ def validate_readings(df: pd.DataFrame) -> pd.DataFrame:
     )
 
     with open("outputs/data_quality_report.json", "w") as f:
-        json.dump({k: int(v) if hasattr(v, 'item') else v for k, v in dq.items()}, f, indent=2)
+        json.dump({k: v.item() if hasattr(v, 'item') else v for k, v in dq.items()}, f, indent=2)
 
     log.info(f"  Data Quality: {dq['data_integrity_pct']}% integrity | "
              f"{dq['missing_energy']:,} missing | {dq['comm_failures']:,} comm failures")
@@ -173,18 +175,21 @@ def transform_readings(readings: pd.DataFrame, consumers: pd.DataFrame,
 
     df["reading_date"] = pd.to_datetime(df["reading_date"])
 
-    # Fill missing with interpolation per consumer
+    # Fill missing with interpolation per consumer, flagging the filled days
+    # as estimated so billed energy can be traced back to real reads
     df = df.sort_values(["consumer_id", "reading_date"])
+    df["is_estimated"] = df["energy_kwh"].isna().astype(int)
     df["energy_kwh"] = (
         df.groupby("consumer_id")["energy_kwh"]
-          .transform(lambda x: x.interpolate(method="linear").fillna(method="ffill").fillna(method="bfill"))
+          .transform(lambda x: x.interpolate(method="linear").ffill().bfill())
     )
 
-    # Billing columns
+    # Billing columns (energy charge per day; the fixed monthly charge is
+    # added once per consumer-month in fact_monthly_kpi)
     df["billing_amount"]  = (df["energy_kwh"] * df["rate_per_unit"]).round(2)
     df["month_year"]      = df["reading_date"].dt.to_period("M").astype(str)
     df["day_of_week"]     = df["reading_date"].dt.day_name()
-    df["is_weekend"]      = df["reading_date"].dt.dayofweek >= 5
+    df["is_weekend"]      = df["reading_date"].dt.day_of_week >= 5
 
     # Demand utilisation
     df["demand_utilisation_pct"] = (
@@ -220,17 +225,24 @@ def load_to_db(consumers: pd.DataFrame, tariffs: pd.DataFrame,
     transformed.to_sql("fact_billing", conn, if_exists="replace", index=False)
 
     # Monthly aggregated table
+    kpi_source = transformed.assign(
+        comm_failed=(transformed["communication_status"] == "FAILED").astype(int)
+    )
     monthly = (
-        transformed.groupby(["consumer_id", "consumer_type", "zone", "month_year"])
+        kpi_source.groupby(["consumer_id", "consumer_type", "zone", "month_year"])
         .agg(
             total_energy_kwh  = ("energy_kwh",     "sum"),
             avg_energy_kwh    = ("energy_kwh",     "mean"),
             billing_amount    = ("billing_amount", "sum"),
-            comm_failure_days = ("is_anomaly",     "sum"),
+            fixed_charge_inr  = ("fixed_charge_month", "first"),
+            estimated_days    = ("is_estimated",   "sum"),
+            comm_failure_days = ("comm_failed",    "sum"),
+            anomaly_days      = ("is_anomaly",     "sum"),
             days_in_month     = ("energy_kwh",     "count"),
         )
         .reset_index()
     )
+    monthly["total_bill_inr"] = (monthly["billing_amount"] + monthly["fixed_charge_inr"]).round(2)
     monthly["data_availability_pct"] = (
         (monthly["days_in_month"] - monthly["comm_failure_days"]) /
          monthly["days_in_month"] * 100
