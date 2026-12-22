@@ -60,7 +60,7 @@ Writes to `data/mdms.db`:
 | `dim_tariffs` | Dimension | Tariff table |
 | `fact_readings` | Fact | Raw daily readings as received |
 | `fact_billing` | Fact | Transformed readings with tariff, billing, utilisation and anomaly columns |
-| `fact_monthly_kpi` | Aggregate | Per consumer per month: total and average energy, billing, anomaly days, days with data and data availability % |
+| `fact_monthly_kpi` | Aggregate | Per consumer per month: total and average energy, billing, communication-failure days, anomaly days, days in the month and data availability % |
 
 It also creates indexes on consumer, reading date and billing month, then logs the row count of every table.
 
@@ -68,7 +68,7 @@ It also creates indexes on consumer, reading date and billing month, then logs t
 
 ## 🧮 SQL analytics
 
-`sql/analytics_queries.sql` holds the analytics queries. The current query is a **monthly KPI dashboard** over `fact_monthly_kpi`: consumers, average data availability, total energy, total billing (₹), average consumption per consumer and total anomaly days, per month.
+`sql/analytics_queries.sql` holds the analytics queries. The current query is a **monthly KPI dashboard** over `fact_monthly_kpi`: consumers, average data availability, total energy, total billing (₹), average consumption per consumer and total communication-failure days, per month.
 
 ---
 
@@ -87,22 +87,26 @@ It also creates indexes on consumer, reading date and billing month, then logs t
 git clone https://github.com/anshsingh0212/energy-etl-sql-analytics.git
 cd energy-etl-sql-analytics
 
-# 2. Install dependencies (pandas 2.x, see note below)
-pip install -r requirements.txt "pandas<3"
+# 2. Install dependencies
+pip install -r requirements.txt
 
-# 3. Create the output folder (the log file is opened before the script creates it)
-mkdir -p outputs
-
-# 4. Run the pipeline: generate → extract → validate → transform → load
+# 3. Run the pipeline: generate → extract → validate → transform → load
 python src/etl_pipeline.py
 
-# 5. Run the SQL analytics (needs the sqlite3 command-line tool)
+# 4. Run the SQL analytics (needs the sqlite3 command-line tool)
 sqlite3 -header -column data/mdms.db < sql/analytics_queries.sql
 ```
 
 Run everything from the repository root, because the scripts use relative paths.
 
-> **pandas version:** the transform step uses `fillna(method="ffill")`, which pandas 3.0 removed. Install pandas 2.x as shown until that call is updated to `.ffill()`.
+### 🧪 Tests
+
+```bash
+pip install pytest
+pytest
+```
+
+The tests run the whole pipeline in a temporary empty folder and check that it starts on a fresh clone, that missing readings are marked as communication failures, that every gap is filled, and that the monthly KPIs count communication failures correctly.
 
 **Configuration:** no environment variables are needed. The database path is `DB_PATH` at the top of each script, and data volumes and date ranges are set in `generate_raw_data()`.
 
@@ -128,6 +132,8 @@ energy-etl-sql-analytics/
 │   └── kpi_report.py          # KPI report generator (in progress)
 ├── sql/
 │   └── analytics_queries.sql  # SQL analytics on the MDMS database
+├── tests/
+│   └── test_etl_pipeline.py   # end-to-end pipeline tests (pytest)
 ├── requirements.txt
 └── README.md
 ```
@@ -136,18 +142,15 @@ energy-etl-sql-analytics/
 
 ## 🧭 Status and roadmap
 
-**Working:** data generation, extract, validation, transform and load into SQLite, plus the monthly KPI query.
+**Working:** data generation, extract, validation, transform and load into SQLite, the monthly KPI query, and automated tests.
 
 **In progress:**
 - **KPI report** (`src/kpi_report.py`): so far it sets up the database connection and a query helper. The plan is a visual dashboard and CSV summaries for management reporting.
 - **More SQL analytics** in `sql/analytics_queries.sql`.
 
-**Known issues to fix:**
-- Missing readings are marked `OK` instead of `FAILED`, because the generator checks `if energy`, and a missing value (NaN) counts as true in Python. As a result, communication failures are reported as 0 and data availability looks close to 100%.
-- `data_integrity_pct` is saved as a whole number in the quality report, so 98.07% is written as 98.
-- `fact_monthly_kpi.comm_failure_days` counts every anomaly, including high-consumption spikes, not only communication failures.
-- The fixed monthly charge and time-of-day rate are loaded but not yet used in billing.
-- No automated tests yet.
+**Next:**
+- Use the fixed monthly charge and time-of-day rate in billing (both are loaded but not yet applied).
+- Flag interpolated readings as estimated, so billing on filled gaps can be told apart.
 
 ---
 
