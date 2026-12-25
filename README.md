@@ -134,7 +134,7 @@ ORDER BY energy_charges_inr DESC;
 
 ---
 
-## ▶️ Run it yourself
+## 🚀 Run it yourself
 
 ```bash
 git clone https://github.com/anshsingh0212/energy-etl-sql-analytics.git
@@ -172,7 +172,7 @@ energy-etl-sql-analytics/
 
 ---
 
-## ⚠️ Limitations
+## 🚧 Limitations
 
 - **Charges cover energy only.** Fixed charges and peak-hour rates are stored but not applied.
 - **Communication failures are not labelled.** Missing readings are counted correctly, but
