@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 # ── LOGGING ───────────────────────────────────────────────────────────────────
+os.makedirs("outputs", exist_ok=True)
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
@@ -102,7 +103,7 @@ def generate_raw_data():
                 "export_kwh"           : round(max(0, np.random.normal(0, 0.5)), 3),
                 "max_demand_kva"       : round(energy / 24 * np.random.uniform(1.5, 2.5), 3) if energy else None,
                 "power_factor_avg"     : round(np.random.uniform(0.85, 0.99), 3),
-                "communication_status" : "OK" if energy else "FAILED",
+                "communication_status" : "OK" if pd.notna(energy) else "FAILED",
                 "reading_source"       : np.random.choice(["AMR", "AMI", "MANUAL"], p=[0.05, 0.90, 0.05]),
             })
 
@@ -177,7 +178,7 @@ def transform_readings(readings: pd.DataFrame, consumers: pd.DataFrame,
     df = df.sort_values(["consumer_id", "reading_date"])
     df["energy_kwh"] = (
         df.groupby("consumer_id")["energy_kwh"]
-          .transform(lambda x: x.interpolate(method="linear").fillna(method="ffill").fillna(method="bfill"))
+          .transform(lambda x: x.interpolate(method="linear").ffill().bfill())
     )
 
     # Billing columns
@@ -221,12 +222,13 @@ def load_to_db(consumers: pd.DataFrame, tariffs: pd.DataFrame,
 
     # Monthly aggregated table
     monthly = (
-        transformed.groupby(["consumer_id", "consumer_type", "zone", "month_year"])
+        transformed.assign(comm_failed=transformed["communication_status"] == "FAILED")
+        .groupby(["consumer_id", "consumer_type", "zone", "month_year"])
         .agg(
             total_energy_kwh  = ("energy_kwh",     "sum"),
             avg_energy_kwh    = ("energy_kwh",     "mean"),
             billing_amount    = ("billing_amount", "sum"),
-            comm_failure_days = ("is_anomaly",     "sum"),
+            comm_failure_days = ("comm_failed",    "sum"),
             days_in_month     = ("energy_kwh",     "count"),
         )
         .reset_index()
@@ -277,5 +279,4 @@ def run_pipeline():
 
 
 if __name__ == "__main__":
-    os.makedirs("outputs", exist_ok=True)
     run_pipeline()
