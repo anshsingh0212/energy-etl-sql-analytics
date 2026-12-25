@@ -4,7 +4,7 @@
 > readings extracted, validated, enriched with tariffs and loaded into SQLite in seconds.
 
 ![Python](https://img.shields.io/badge/Python-3776AB?style=flat&logo=python&logoColor=white)
-![pandas](https://img.shields.io/badge/pandas-2.x-150458?style=flat&logo=pandas&logoColor=white)
+![pandas](https://img.shields.io/badge/pandas-150458?style=flat&logo=pandas&logoColor=white)
 ![SQLite](https://img.shields.io/badge/SQLite-003B57?style=flat&logo=sqlite&logoColor=white)
 
 ---
@@ -31,6 +31,7 @@ them for billing. This project builds a small version of that flow:
 2. **Checks** data quality and writes a report.
 3. **Transforms** readings: fills gaps, applies tariffs, calculates charges and flags anomalies.
 4. **Loads** everything into an indexed SQLite database for SQL analysis.
+5. **Reports** KPIs as a dashboard image and CSV summaries.
 
 The scenario is modelled on AMI/MDMS systems under India's RDSS smart metering programme.
 All data is synthetic.
@@ -57,6 +58,8 @@ All data is synthetic.
 
 Industrial consumers are 15% of the connections but 69% of the energy charges.
 
+![KPI dashboard](assets/kpi_dashboard.png)
+
 ---
 
 ## 🏗 Architecture
@@ -71,6 +74,7 @@ flowchart LR
     E --> G[data_quality_report.json]
     F --> H[(SQLite<br/>data/mdms.db)]
     H --> I[analytics_queries.sql]
+    I --> J[kpi_report.py<br/>dashboard + CSVs]
 ```
 
 ---
@@ -82,8 +86,9 @@ flowchart LR
 | **Generate** | Creates the three source CSVs. About 2% of readings are missing, as with real communication failures. |
 | **Extract** | Reads the CSVs and logs row and column counts. |
 | **Validate** | Counts missing, negative and duplicate readings and saves a JSON report. |
-| **Transform** | Joins consumers and tariffs, interpolates gaps per consumer, and calculates energy charges and demand utilisation. Flags readings more than 3 standard deviations above the consumer's mean. |
+| **Transform** | Joins consumers and tariffs, interpolates gaps per consumer, and calculates energy charges and demand utilisation. Flags failed communication and readings more than 3 standard deviations above the consumer's mean. |
 | **Load** | Writes five tables, adds indexes and logs row counts. |
+| **Report** | `kpi_report.py` runs the KPI queries and saves a dashboard and three CSVs. |
 
 Each run is logged to the console and to `outputs/etl_pipeline.log`.
 
@@ -97,7 +102,7 @@ Each run is logged to the console and to `outputs/etl_pipeline.log`.
 | `dim_tariffs` | 4 | Unit rate, fixed charge, peak rate and peak hours |
 | `fact_readings` | 29,484 | Daily readings as received |
 | `fact_billing` | 29,484 | Cleaned readings with tariff, charges and anomaly flag |
-| `fact_monthly_kpi` | 972 | Monthly totals per consumer |
+| `fact_monthly_kpi` | 972 | Monthly totals, failed days and data availability per consumer |
 
 Indexes cover consumer and date on `fact_readings`, and month on `fact_billing`.
 
@@ -114,14 +119,14 @@ Indexes cover consumer and date on `fact_readings`, and month on `fact_billing`.
 
 `sql/analytics_queries.sql` holds the monthly KPI query. Its main columns return:
 
-| Month | Consumers | Energy (kWh) | Energy charges (₹) | Average per consumer (kWh) |
-|---|--:|--:|--:|--:|
-| 2024-10 | 162 | 203,641.80 | 15,17,903.61 | 1,257.05 |
-| 2024-11 | 162 | 194,602.10 | 14,49,971.16 | 1,201.25 |
-| 2024-12 | 162 | 203,752.05 | 15,18,363.45 | 1,257.73 |
-| 2025-01 | 162 | 203,520.16 | 15,16,941.39 | 1,256.30 |
-| 2025-02 | 162 | 183,211.50 | 13,65,656.79 | 1,130.94 |
-| 2025-03 | 162 | 200,352.49 | 14,93,109.89 | 1,236.74 |
+| Month | Consumers | Energy (kWh) | Energy charges (₹) | Failed meter-days | Data availability |
+|---|--:|--:|--:|--:|--:|
+| 2024-10 | 162 | 203,641.80 | 15,17,903.61 | 108 | 97.85% |
+| 2024-11 | 162 | 194,602.10 | 14,49,971.16 | 85 | 98.25% |
+| 2024-12 | 162 | 203,752.05 | 15,18,363.45 | 101 | 97.99% |
+| 2025-01 | 162 | 203,520.16 | 15,16,941.39 | 82 | 98.37% |
+| 2025-02 | 162 | 183,211.50 | 13,65,656.79 | 97 | 97.86% |
+| 2025-03 | 162 | 200,352.49 | 14,93,109.89 | 95 | 98.11% |
 
 The database suits further queries too. For example, energy charges by zone:
 
@@ -139,15 +144,13 @@ ORDER BY energy_charges_inr DESC;
 ```bash
 git clone https://github.com/anshsingh0212/energy-etl-sql-analytics.git
 cd energy-etl-sql-analytics
-pip install -r requirements.txt "pandas<3"
+pip install -r requirements.txt
 
-mkdir outputs                 # needed before the first run
-python src/etl_pipeline.py    # a few seconds
+python src/etl_pipeline.py    # build the database
+python src/kpi_report.py      # dashboard and CSVs in outputs/
 ```
 
-`pandas<3` matters: the script uses `fillna(method=...)`, which pandas 3 removed.
-
-Then run the KPI query:
+To run the KPI query on its own:
 
 ```bash
 python -c "import sqlite3, pandas as pd; print(pd.read_sql(open('sql/analytics_queries.sql', encoding='utf-8').read(), sqlite3.connect('data/mdms.db')).to_string())"
@@ -163,11 +166,12 @@ You can also open `data/mdms.db` in [DB Browser for SQLite](https://sqlitebrowse
 energy-etl-sql-analytics/
 ├── src/
 │   ├── etl_pipeline.py          # generate, extract, validate, transform, load
-│   └── kpi_report.py            # KPI report (work in progress)
+│   └── kpi_report.py            # KPI dashboard and CSV summaries
 ├── sql/analytics_queries.sql    # monthly KPI query
+├── assets/                      # dashboard used in this README
 ├── requirements.txt
 ├── data/                        # CSVs and database, created on run (not committed)
-└── outputs/                     # log and quality report, created on run (not committed)
+└── outputs/                     # log, quality report and KPIs, created on run (not committed)
 ```
 
 ---
@@ -175,11 +179,9 @@ energy-etl-sql-analytics/
 ## 🚧 Limitations
 
 - **Charges cover energy only.** Fixed charges and peak-hour rates are stored but not applied.
-- **Communication failures are not labelled.** Missing readings are counted correctly, but
-  `communication_status` stays `OK` for them. As a result, `comm_failure_days` and
-  `data_availability_pct` in the monthly table reflect usage anomalies, not lost
-  communication.
-- **`kpi_report.py` is a stub.** It has the setup and a query helper, but no report yet.
+- **Filled gaps are billed as estimates.** Interpolated readings are charged like real ones;
+  `communication_status` shows which they are.
+- **The data is synthetic**, so the usage patterns are simpler than real consumers'.
 
 ---
 
